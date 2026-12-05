@@ -19,6 +19,7 @@
         S2N_BN_FUNCTION_TYPE_DIRECTIVE(bignum_mod_p384)
         S2N_BN_SYM_PRIVACY_DIRECTIVE(bignum_mod_p384)
         .text
+        .balign 32
 
 #define z %rdi
 #define k %rsi
@@ -197,8 +198,6 @@ Lbignum_mod_p384_writeback:
 #endif
         CFI_RET
 
-S2N_BN_SIZE_DIRECTIVE(bignum_mod_p384)
-
 Lbignum_mod_p384_shortinput:
 
         xorq    m0, m0
@@ -224,6 +223,8 @@ Lbignum_mod_p384_shortinput:
         jz      Lbignum_mod_p384_writeback
         movq    32(%rdx), m4
         jmp     Lbignum_mod_p384_writeback
+
+S2N_BN_SIZE_DIRECTIVE(bignum_mod_p384)
 
 #if defined(__linux__) && defined(__ELF__)
 .section .note.GNU-stack,"",%progbits

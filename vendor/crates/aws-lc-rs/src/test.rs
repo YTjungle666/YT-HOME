@@ -181,6 +181,8 @@ impl TestCase {
             "SHA3_256" => Some(&digest::SHA3_256),
             "SHA3_384" => Some(&digest::SHA3_384),
             "SHA3_512" => Some(&digest::SHA3_512),
+            #[cfg(all(feature = "unstable", not(feature = "fips")))]
+            "KECCAK256" => Some(&crate::digest::sha::KECCAK256),
             _ => unreachable!("Unsupported digest algorithm: {}", name),
         }
     }
@@ -396,7 +398,7 @@ fn parse_test_case(
             Some(line) if line.starts_with('[') => {
                 assert!(is_first_line);
                 assert!(line.ends_with(']'));
-                current_section.truncate(0);
+                current_section.clear();
                 current_section.push_str(line);
                 let _: Option<char> = current_section.pop();
                 let _: char = current_section.remove(0);

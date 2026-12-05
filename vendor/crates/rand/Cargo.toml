@@ -112,7 +112,7 @@ features = ["alloc"]
 default-features = false
 
 [dev-dependencies.rand_pcg]
-version = "0.10.0"
+version = "0.10"
 
 [dev-dependencies.rayon]
 version = "1.7"

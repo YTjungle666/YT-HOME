@@ -1,20 +1,54 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0 OR ISC
 
-use crate::cc_builder::CcBuilder;
+use crate::cc_builder::{asm_debug_prefix_map_flag, CcBuilder};
 use crate::OutputLib::{Crypto, Ssl};
 use crate::{
-    allow_prebuilt_nasm, cargo_env, disable_jitter_entropy, effective_target, emit_warning,
-    execute_command, get_crate_cflags, is_crt_static, is_fips_build, is_no_asm,
-    is_no_pregenerated_src, optional_env, optional_env_optional_crate_target, set_env,
-    set_env_for_target, target_arch, target_env, target_os, test_clang_cl_command,
-    test_nasm_command, use_prebuilt_nasm, OutputLibType,
+    allow_prebuilt_nasm, cargo_env, effective_target, emit_warning, execute_command,
+    export_crate_compilers, get_crate_cflags, is_crt_static, is_fips_build, is_fips_crate,
+    is_no_asm, is_no_pregenerated_src, is_small, optional_env, optional_env_optional_crate_target,
+    sanitizer, set_env, set_env_for_target, should_build_jitter_entropy, target, target_arch,
+    target_env, target_is_msvc, target_os, test_clang_cl_command, test_nasm_command,
+    use_prebuilt_nasm, OutputLibType,
 };
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+use crate::is_lto_flag;
+
+/// Strip LTO-related flags from a CFLAGS string. LTO flags interfere with the
+/// FIPS delocator pipeline, which compiles C to assembly (`-S`) and processes it
+/// with a Go tool. The combination of `-S` and `-flto` causes GCC to produce
+/// GIMPLE-annotated output that the delocator cannot handle. Additionally, LTO
+/// object files mixed with hand-written assembly in static libraries can cause
+/// linker errors (e.g. `R_X86_64_32` relocations incompatible with PIE).
+/// See also: aws-lc `CMakeLists.txt` which disables assembly when LTO is active.
+fn strip_lto_flags(cflags: &str) -> String {
+    cflags
+        .split_whitespace()
+        .filter(|flag| !is_lto_flag(flag))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const fn cmake_bool(value: bool) -> &'static str {
+    if value {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
+
+const fn cmake_nasm_small_flags(value: bool) -> &'static str {
+    if value {
+        "-DOPENSSL_SMALL=1 -DMY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX=1"
+    } else {
+        ""
+    }
+}
 
 pub(crate) struct CmakeBuilder {
     manifest_dir: PathBuf,
@@ -79,12 +113,20 @@ impl CmakeBuilder {
             self.build_prefix.clone(),
             self.output_lib_type,
         );
+        export_crate_compilers();
         let cc_build = cc::Build::new();
-        let (is_like_msvc, build_options) =
+        let (is_cl_like, build_options) =
             cc_builder.collect_universal_build_options(&cc_build, true);
         for option in &build_options {
-            option.apply_cmake(cmake_cfg, is_like_msvc);
+            option.apply_cmake(cmake_cfg, is_cl_like);
         }
+
+        // CMake seeds `CMAKE_C_FLAGS` and `CMAKE_ASM_FLAGS` separately, so the C-side
+        // prefix-map does not cover `.S` sources; mirror it via `asmflag()` when needed.
+        if let Some(asm_flag) = asm_debug_prefix_map_flag(&self.manifest_dir) {
+            cmake_cfg.asmflag(asm_flag);
+        }
+
         cmake_cfg
     }
 
@@ -152,7 +194,7 @@ impl CmakeBuilder {
                 cmake_cfg.define("DISABLE_PERL", "ON");
                 cmake_cfg.define("DISABLE_GO", "ON");
             }
-            if Some(true) == disable_jitter_entropy() {
+            if !should_build_jitter_entropy() {
                 cmake_cfg.define("DISABLE_CPU_JITTER_ENTROPY", "ON");
             }
 
@@ -170,15 +212,38 @@ impl CmakeBuilder {
             }
         }
 
-        if cfg!(feature = "asan") {
-            set_env_for_target("CC", "clang");
-            set_env_for_target("CXX", "clang++");
-
-            cmake_cfg.define("ASAN", "1");
+        // Always set these cache entries (ON/OFF, flags/empty): the CMake cache in
+        // OUT_DIR persists across builds, so a stale value could survive a toggle.
+        let small = is_small();
+        let small_value = cmake_bool(small);
+        cmake_cfg.define("OPENSSL_SMALL", small_value);
+        if is_fips_crate() {
+            // Only the pinned FIPS branch needs this; mainline CMakeLists
+            // derives it from OPENSSL_SMALL.
+            cmake_cfg.define("MY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX", small_value);
+        }
+        if target_os() == "windows" && target_arch() == "x86_64" {
+            // Raw NASM cannot include target.h, and add_definitions does not reach it.
+            cmake_cfg.define("CMAKE_ASM_NASM_FLAGS", cmake_nasm_small_flags(small));
+        }
+        if small {
+            emit_warning(
+                "Size-optimized AWS-LC build enabled. Applying OPENSSL_SMALL and disabling AVX-512 assembly.",
+            );
         }
 
+        Self::configure_sanitizer(&mut cmake_cfg);
+
         if let Some(cflags) = get_crate_cflags() {
-            set_env_for_target("CFLAGS", cflags);
+            let cflags = if is_fips_build() {
+                strip_lto_flags(&cflags)
+            } else {
+                cflags
+            };
+            // Set both the target-specific and base CFLAGS. cmake-rs reads
+            // the base CFLAGS env var directly, so we must override it too.
+            set_env_for_target("CFLAGS", &cflags);
+            set_env("CFLAGS", &cflags);
         }
 
         // cmake-rs has logic that strips Optimization/Debug options that are passed via CFLAGS:
@@ -199,7 +264,7 @@ impl CmakeBuilder {
             } else if use_prebuilt_nasm() {
                 self.configure_prebuilt_nasm(&mut cmake_cfg);
             }
-            if target_env().as_str() == "msvc" {
+            if target_is_msvc() {
                 let mut msvcrt = String::from_str("MultiThreaded").unwrap();
                 if is_crt_static() {
                     cmake_cfg.static_crt(true);
@@ -381,6 +446,14 @@ impl CmakeBuilder {
                 cmake_cfg.define("CMAKE_SYSTEM_PROCESSOR", arch);
             }
         }
+
+        // Workaround for win7-windows-gnu targets: the upstream C source gates the
+        // Win7 compat path with `!defined(__MINGW32__)`. CMakeLists.txt already sets
+        // _WIN32_WINNT for MinGW, but we must force AWSLC_WINDOWS_7_COMPAT until the
+        // upstream fix lands: https://github.com/aws/aws-lc/pull/3239
+        if target().contains("-win7-windows-gnu") {
+            cmake_cfg.cflag("-DAWSLC_WINDOWS_7_COMPAT");
+        }
     }
 
     /// Returns the architecture argument for `vcvarsall.bat`.
@@ -435,6 +508,12 @@ impl CmakeBuilder {
         emit_warning("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
         emit_warning("!!!   Using pre-built NASM binaries   !!!");
         emit_warning("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+        if is_small() {
+            emit_warning(
+                "Prebuilt NASM objects cannot apply size-optimization definitions. \
+                 Install NASM to minimize Windows assembly code.",
+            );
+        }
 
         let script_path = self.select_prebuilt_nasm_script();
         let script_path = script_path.display().to_string();
@@ -465,6 +544,77 @@ impl CmakeBuilder {
             "CMAKE_ASM_NASM_COMPILE_OPTIONS_MSVC_DEBUG_INFORMATION_FORMAT_ProgramDatabase",
             "",
         );
+    }
+
+    /// Configure the `CMake` build for sanitizer instrumentation.
+    ///
+    /// Resolves the active sanitizer from either the `asan` Cargo feature flag
+    /// (kept for backward compatibility) or the `AWS_LC_SYS_SANITIZER` /
+    /// `AWS_LC_FIPS_SYS_SANITIZER` environment variable (preferred). Supported
+    /// values: `asan`, `msan`, `tsan`.
+    fn configure_sanitizer(cmake_cfg: &mut cmake::Config) {
+        let feature_sanitizer = if cfg!(feature = "asan") {
+            Some("asan")
+        } else {
+            None
+        };
+        let env_sanitizer = sanitizer();
+        let env_sanitizer = env_sanitizer.as_deref();
+
+        let active_sanitizer = match (feature_sanitizer, env_sanitizer) {
+            (Some(f), Some(e)) if f != e => {
+                panic!(
+                    "Conflicting sanitizer configuration: feature flag '{f}' and \
+                     AWS_LC_SYS_SANITIZER='{e}'. Remove one to resolve the conflict."
+                );
+            }
+            (Some(f), _) => Some(f),
+            (_, Some(e)) => Some(e),
+            _ => None,
+        };
+
+        if let Some(san) = active_sanitizer {
+            set_env_for_target("CC", "clang");
+            set_env_for_target("CXX", "clang++");
+
+            match san {
+                "asan" => {
+                    cmake_cfg.define("ASAN", "1");
+                }
+                "msan" => {
+                    // AWS-LC's CMakeLists.txt correctly skips the FIPS
+                    // delocator when MSAN is set, but bcm.c guards the
+                    // integrity-test symbols with `#if !defined(OPENSSL_ASAN)`
+                    // only — it does not check OPENSSL_MSAN. Until the
+                    // upstream C guard is broadened, MSAN + FIPS will produce
+                    // undefined-symbol link errors for BORINGSSL_bcm_text_*.
+                    assert!(
+                        !is_fips_build(),
+                        "MemorySanitizer is not supported for FIPS builds. \
+                         The FIPS integrity check in bcm.c lacks an \
+                         OPENSSL_MSAN guard, causing undefined-symbol link \
+                         errors (BORINGSSL_bcm_text_start/end/hash)."
+                    );
+                    cmake_cfg.define("MSAN", "1");
+                }
+                "tsan" => {
+                    cmake_cfg.define("TSAN", "1");
+                    // AWS-LC's CMakeLists.txt defines BORINGSSL_DISPATCH_TEST for
+                    // non-FIPS, non-release builds. That macro enables non-atomic
+                    // writes to a global BORINGSSL_function_hit[] array from ~15
+                    // dispatch points (C and assembly), which TSAN flags as data
+                    // races. The writes are benign (idempotent store of 1), but
+                    // suppressing every function name is impractical. Force the C
+                    // library to build in Release mode so the macro is never
+                    // defined. This matches AWS-LC's own sanitizer CI, which
+                    // always uses -DCMAKE_BUILD_TYPE=Release.
+                    cmake_cfg.profile("Release");
+                }
+                other => {
+                    panic!("Unsupported sanitizer: '{other}'. Supported values: asan, msan, tsan")
+                }
+            }
+        }
     }
 
     fn configure_open_harmony(cmake_cfg: &mut cmake::Config) {
@@ -549,10 +699,14 @@ impl crate::Builder for CmakeBuilder {
                 eprintln!("Missing dependency: nasm");
                 missing_dependency = true;
             }
-            if target_arch() == "aarch64" && target_env() == "msvc" && !test_clang_cl_command() {
-                eprintln!("Missing dependency: clang-cl");
-                missing_dependency = true;
-            }
+        }
+        if target_os() == "windows"
+            && target_arch() == "aarch64"
+            && target_is_msvc()
+            && !test_clang_cl_command()
+        {
+            eprintln!("Missing dependency: clang-cl");
+            missing_dependency = true;
         }
         if let Some(cmake_cmd) = find_cmake_command() {
             unsafe {
@@ -572,6 +726,12 @@ impl crate::Builder for CmakeBuilder {
     fn build(&self) -> Result<(), String> {
         self.build_library();
 
+        crate::emit_source_library_metadata(
+            &self.artifact_output_dir(),
+            self.output_lib_type,
+            &self.build_prefix,
+        );
+
         println!(
             "cargo:rustc-link-search=native={}",
             self.artifact_output_dir().display()
@@ -579,22 +739,68 @@ impl crate::Builder for CmakeBuilder {
 
         println!(
             "cargo:rustc-link-lib={}={}",
-            self.output_lib_type.rust_lib_type(),
+            self.output_lib_type.rust_link_lib_kind(),
             Crypto.libname(&self.build_prefix)
         );
 
         if cfg!(feature = "ssl") {
             println!(
                 "cargo:rustc-link-lib={}={}",
-                self.output_lib_type.rust_lib_type(),
+                self.output_lib_type.rust_link_lib_kind(),
                 Ssl.libname(&self.build_prefix)
             );
         }
+
+        crate::emit_source_build_metadata(&self.manifest_dir, &self.build_prefix);
 
         Ok(())
     }
 
     fn name(&self) -> &'static str {
         "CMake"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cmake_bool, cmake_nasm_small_flags, strip_lto_flags};
+
+    #[test]
+    fn test_cmake_bool() {
+        assert_eq!(cmake_bool(true), "ON");
+        assert_eq!(cmake_bool(false), "OFF");
+    }
+
+    #[test]
+    fn test_cmake_nasm_small_flags() {
+        assert_eq!(
+            cmake_nasm_small_flags(true),
+            "-DOPENSSL_SMALL=1 -DMY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX=1"
+        );
+        assert_eq!(cmake_nasm_small_flags(false), "");
+    }
+
+    #[test]
+    fn test_strip_lto_flags() {
+        // RPM-style CFLAGS with -flto=auto and -ffat-lto-objects
+        let input = "-O2 -ftree-vectorize -flto=auto -ffat-lto-objects -fexceptions -g -fPIC";
+        assert_eq!(
+            strip_lto_flags(input),
+            "-O2 -ftree-vectorize -fexceptions -g -fPIC"
+        );
+
+        // Various LTO flag forms
+        assert_eq!(strip_lto_flags("-flto -O2"), "-O2");
+        assert_eq!(strip_lto_flags("-flto=thin -O2"), "-O2");
+        assert_eq!(strip_lto_flags("-flto=full -O2"), "-O2");
+        assert_eq!(strip_lto_flags("-flto=4 -O2"), "-O2");
+        assert_eq!(strip_lto_flags("-fno-fat-lto-objects -O2"), "-O2");
+
+        // No LTO flags - passthrough
+        let no_lto = "-O2 -fPIC -g";
+        assert_eq!(strip_lto_flags(no_lto), no_lto);
+
+        // Empty input
+        assert_eq!(strip_lto_flags(""), "");
     }
 }
