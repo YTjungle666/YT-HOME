@@ -3,7 +3,11 @@ targets = []
 
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0459", reason = "SQLite 3.46.0 is locally backported with the upstream CVE-2026-119375 WAL page initialization fix." },
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml has no known vulnerability; replacing the YAML serializer is tracked separately." },
+  { crate = "spin@0.9.8", reason = "flume pins this yanked release; it has no advisory and no semver-compatible non-yanked release." },
+]
 
 [bans]
 multiple-versions = "allow"

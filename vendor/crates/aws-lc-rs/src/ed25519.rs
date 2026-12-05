@@ -33,7 +33,7 @@ const ED25519_SIGNATURE_LEN: usize = crate::aws_lc::ED25519_SIGNATURE_LEN as usi
 const ED25519_SEED_LEN: usize = 32;
 
 /// Parameters for `EdDSA` signing and verification.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EdDSAParameters;
 
 impl sealed::Sealed for EdDSAParameters {}
@@ -115,6 +115,7 @@ pub(crate) fn parse_ed25519_public_key(key_bytes: &[u8]) -> Result<LcPtr<EVP_PKE
 }
 
 /// An Ed25519 key pair, for signing.
+#[derive(Clone)]
 #[allow(clippy::module_name_repetitions)]
 pub struct Ed25519KeyPair {
     evp_pkey: LcPtr<EVP_PKEY>,

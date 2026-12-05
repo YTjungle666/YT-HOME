@@ -20,8 +20,7 @@
 #include "common.h"
 #if !defined(MLK_CONFIG_MULTILEVEL_NO_SHARED)
 
-#include <stdint.h>
-#include <string.h>
+
 #include "cbmc.h"
 #include "debug.h"
 #include "poly.h"
@@ -29,22 +28,18 @@
 #include "symmetric.h"
 #include "verify.h"
 
-/*************************************************
- * Name:        mlk_fqmul
+/**
+ * Montgomery multiplication modulo MLKEM_Q.
  *
- * Description: Montgomery multiplication modulo MLKEM_Q
+ * @reference{`fqmul()` in the reference implementation @[REF].}
  *
- * Arguments:   - int16_t a: first factor
- *                  Can be any int16_t.
- *              - int16_t b: second factor.
- *                  Must be signed canonical (abs value <(MLKEM_Q+1)/2)
+ * @param a First factor. Can be any int16_t.
+ * @param b Second factor. Must be signed canonical
+ *          (abs value < (MLKEM_Q+1)/2).
  *
- * Returns 16-bit integer congruent to a*b*R^{-1} mod MLKEM_Q, and
- * smaller than MLKEM_Q in absolute value.
- *
- **************************************************/
-
-/* Reference: `fqmul()` in the reference implementation @[REF]. */
+ * @return 16-bit integer congruent to a*b*R^{-1} mod MLKEM_Q, and
+ *         smaller than MLKEM_Q in absolute value.
+ */
 static MLK_INLINE int16_t mlk_fqmul(int16_t a, int16_t b)
 __contract__(
   requires(b > -MLKEM_Q_HALF && b < MLKEM_Q_HALF)
@@ -66,20 +61,17 @@ __contract__(
   return res;
 }
 
-/*************************************************
- * Name:        mlk_barrett_reduce
+/**
+ * Barrett reduction; given a 16-bit integer a, computes the centered
+ * representative congruent to a mod MLKEM_Q in [-(MLKEM_Q-1)/2, (MLKEM_Q-1)/2].
  *
- * Description: Barrett reduction; given a 16-bit integer a, computes
- *              centered representative congruent to a mod q in
- *              {-(q-1)/2,...,(q-1)/2}
+ * @reference{`barrett_reduce()` in the reference implementation @[REF].}
  *
- * Arguments:   - int16_t a: input integer to be reduced
+ * @param a Input integer to be reduced.
  *
- * Returns:     integer in {-(q-1)/2,...,(q-1)/2} congruent to a modulo q.
- *
- **************************************************/
-
-/* Reference: `barrett_reduce()` in the reference implementation @[REF]. */
+ * @return Integer in [-(MLKEM_Q-1)/2, (MLKEM_Q-1)/2] congruent to @p a modulo
+ *         MLKEM_Q.
+ */
 static MLK_INLINE int16_t mlk_barrett_reduce(int16_t a)
 __contract__(
   ensures(return_value > -MLKEM_Q_HALF && return_value < MLKEM_Q_HALF)
@@ -101,7 +93,7 @@ __contract__(
    * Here, we assume it's sign-preserving "arithmetic" shift right.
    * See (C99 6.5.7 (5))
    */
-  const int32_t t = (magic * a + (1 << 25)) >> 26;
+  const int32_t t = (magic * a + ((int32_t)1 << 25)) >> 26;
 
   /*
    * t is in -10 .. +10, so we need 32-bit math to
@@ -113,12 +105,32 @@ __contract__(
   return res;
 }
 
+#if !defined(MLK_CONFIG_NO_KEYPAIR_API)
 /* Reference: `poly_tomont()` in the reference implementation @[REF]. */
-MLK_INTERNAL_API
-void mlk_poly_tomont(mlk_poly *r)
+MLK_STATIC_TESTABLE void mlk_poly_tomont_c(mlk_poly *r)
+__contract__(
+  requires(memory_no_alias(r, sizeof(mlk_poly)))
+  assigns(memory_slice(r, sizeof(mlk_poly)))
+  ensures(array_abs_bound(r->coeffs, 0, MLKEM_N, MLKEM_Q))
+)
 {
   unsigned i;
   const int16_t f = 1353; /* check-magic: 1353 == signed_mod(2^32, MLKEM_Q) */
+  for (i = 0; i < MLKEM_N; i++)
+  __loop__(
+    invariant(i <= MLKEM_N)
+    invariant(array_abs_bound(r->coeffs, 0, i, MLKEM_Q))
+    decreases(MLKEM_N - i))
+  {
+    r->coeffs[i] = mlk_fqmul(r->coeffs[i], f);
+  }
+
+  mlk_assert_abs_bound(r, MLKEM_N, MLKEM_Q);
+}
+
+MLK_INTERNAL_API
+void mlk_poly_tomont(mlk_poly *r)
+{
 #if defined(MLK_USE_NATIVE_POLY_TOMONT)
   int ret;
   ret = mlk_poly_tomont_native(r->coeffs);
@@ -128,33 +140,26 @@ void mlk_poly_tomont(mlk_poly *r)
     return;
   }
 #endif /* MLK_USE_NATIVE_POLY_TOMONT */
-  for (i = 0; i < MLKEM_N; i++)
-  __loop__(
-    invariant(i <= MLKEM_N)
-    invariant(array_abs_bound(r->coeffs, 0, i, MLKEM_Q)))
-  {
-    r->coeffs[i] = mlk_fqmul(r->coeffs[i], f);
-  }
 
-  mlk_assert_abs_bound(r, MLKEM_N, MLKEM_Q);
+  mlk_poly_tomont_c(r);
 }
+#endif /* !MLK_CONFIG_NO_KEYPAIR_API */
 
-/************************************************************
- * Name: mlk_scalar_signed_to_unsigned_q
+/**
+ * Constant-time conversion of signed representatives modulo MLKEM_Q within
+ * range [-(MLKEM_Q-1), MLKEM_Q-1] into unsigned representatives within
+ * range [0, MLKEM_Q-1].
  *
- * Description: Constant-time conversion of signed representatives
- *              modulo MLKEM_Q within range (-(MLKEM_Q-1) .. (MLKEM_Q-1))
- *              into unsigned representatives within range (0..(MLKEM_Q-1)).
+ * @reference{Not present in the reference implementation @[REF]. Used here
+ * to implement different semantics of `poly_reduce()`; see below. In the
+ * reference implementation @[REF] this logic is part of all compression
+ * functions (see `compress.c`).}
  *
- * Arguments: c: signed coefficient to be converted
+ * @param c Signed coefficient to be converted.
  *
- ************************************************************/
-
-/* Reference: Not present in the reference implementation @[REF].
- *            - Used here to implement different semantics of `poly_reduce()`;
- *              see below. in the reference implementation @[REF], this logic is
- *              part of all compression functions (see `compress.c`). */
-static MLK_INLINE uint16_t mlk_scalar_signed_to_unsigned_q(int16_t c)
+ * @return Unsigned representative in [0, MLKEM_Q).
+ */
+static MLK_INLINE int16_t mlk_scalar_signed_to_unsigned_q(int16_t c)
 __contract__(
   requires(c > -MLKEM_Q && c < MLKEM_Q)
   ensures(return_value >= 0 && return_value < MLKEM_Q)
@@ -162,12 +167,14 @@ __contract__(
 {
   mlk_assert_abs_bound(&c, 1, MLKEM_Q);
 
-  /* Add Q if c is negative, but in constant time */
-  c = mlk_ct_sel_int16(c + MLKEM_Q, c, mlk_ct_cmask_neg_i16(c));
+  /* Add MLKEM_Q if c is negative, but in constant time.
+   *
+   * Note that c + MLKEM_Q does not overflow in int16_t,
+   * so the cast to uint16_t is safe. */
+  c = mlk_ct_sel_int16((int16_t)(c + MLKEM_Q), c, mlk_ct_cmask_neg_i16(c));
 
-  /* and therefore cast to uint16_t is safe. */
   mlk_assert_bound(&c, 1, 0, MLKEM_Q);
-  return (uint16_t)c;
+  return c;
 }
 
 /* Reference: `poly_reduce()` in the reference implementation @[REF]
@@ -177,10 +184,33 @@ __contract__(
  *              here to go from signed to unsigned representatives.
  *              This conditional addition is then dropped from all
  *              polynomial compression functions instead (see `compress.c`). */
+MLK_STATIC_TESTABLE void mlk_poly_reduce_c(mlk_poly *r)
+__contract__(
+  requires(memory_no_alias(r, sizeof(mlk_poly)))
+  assigns(memory_slice(r, sizeof(mlk_poly)))
+  ensures(array_bound(r->coeffs, 0, MLKEM_N, 0, MLKEM_Q))
+)
+{
+  unsigned i;
+
+  for (i = 0; i < MLKEM_N; i++)
+  __loop__(
+    invariant(i <= MLKEM_N)
+    invariant(array_bound(r->coeffs, 0, i, 0, MLKEM_Q))
+    decreases(MLKEM_N - i))
+  {
+    /* Barrett reduction, giving signed canonical representative */
+    int16_t t = mlk_barrett_reduce(r->coeffs[i]);
+    /* Conditional addition to get unsigned canonical representative */
+    r->coeffs[i] = mlk_scalar_signed_to_unsigned_q(t);
+  }
+
+  mlk_assert_bound(r, MLKEM_N, 0, MLKEM_Q);
+}
+
 MLK_INTERNAL_API
 void mlk_poly_reduce(mlk_poly *r)
 {
-  unsigned i;
 #if defined(MLK_USE_NATIVE_POLY_REDUCE)
   int ret;
   ret = mlk_poly_reduce_native(r->coeffs);
@@ -191,18 +221,7 @@ void mlk_poly_reduce(mlk_poly *r)
   }
 #endif /* MLK_USE_NATIVE_POLY_REDUCE */
 
-  for (i = 0; i < MLKEM_N; i++)
-  __loop__(
-    invariant(i <= MLKEM_N)
-    invariant(array_bound(r->coeffs, 0, i, 0, MLKEM_Q)))
-  {
-    /* Barrett reduction, giving signed canonical representative */
-    int16_t t = mlk_barrett_reduce(r->coeffs[i]);
-    /* Conditional addition to get unsigned canonical representative */
-    r->coeffs[i] = mlk_scalar_signed_to_unsigned_q(t);
-  }
-
-  mlk_assert_bound(r, MLKEM_N, 0, MLKEM_Q);
+  mlk_poly_reduce_c(r);
 }
 
 /* Reference: `poly_add()` in the reference implementation @[REF].
@@ -216,12 +235,15 @@ void mlk_poly_add(mlk_poly *r, const mlk_poly *b)
   __loop__(
     invariant(i <= MLKEM_N)
     invariant(forall(k0, i, MLKEM_N, r->coeffs[k0] == loop_entry(*r).coeffs[k0]))
-    invariant(forall(k1, 0, i, r->coeffs[k1] == loop_entry(*r).coeffs[k1] + b->coeffs[k1])))
+    invariant(forall(k1, 0, i, r->coeffs[k1] == loop_entry(*r).coeffs[k1] + b->coeffs[k1]))
+    decreases(MLKEM_N - i))
   {
-    r->coeffs[i] = r->coeffs[i] + b->coeffs[i];
+    /* The preconditions imply that the addition stays within int16_t. */
+    r->coeffs[i] = (int16_t)(r->coeffs[i] + b->coeffs[i]);
   }
 }
 
+#if !defined(MLK_CONFIG_NO_DECAPS_API)
 /* Reference: `poly_sub()` in the reference implementation @[REF].
  *            - We use destructive version (output=first input) to avoid
  *              reasoning about aliasing in the CBMC specification */
@@ -233,11 +255,14 @@ void mlk_poly_sub(mlk_poly *r, const mlk_poly *b)
   __loop__(
     invariant(i <= MLKEM_N)
     invariant(forall(k0, i, MLKEM_N, r->coeffs[k0] == loop_entry(*r).coeffs[k0]))
-    invariant(forall(k1, 0, i, r->coeffs[k1] == loop_entry(*r).coeffs[k1] - b->coeffs[k1])))
+    invariant(forall(k1, 0, i, r->coeffs[k1] == loop_entry(*r).coeffs[k1] - b->coeffs[k1]))
+    decreases(MLKEM_N - i))
   {
-    r->coeffs[i] = r->coeffs[i] - b->coeffs[i];
+    /* The preconditions imply that the subtraction stays within int16_t. */
+    r->coeffs[i] = (int16_t)(r->coeffs[i] - b->coeffs[i]);
   }
 }
+#endif /* !MLK_CONFIG_NO_DECAPS_API */
 
 #include "zetas.inc"
 
@@ -245,25 +270,26 @@ void mlk_poly_sub(mlk_poly *r, const mlk_poly *b)
  *            - The reference implementation does not use a
  *              multiplication cache ('mulcache'). This idea originates
  *              from @[NeonNTT] and is used at the C level here. */
-MLK_INTERNAL_API
-void mlk_poly_mulcache_compute(mlk_poly_mulcache *x, const mlk_poly *a)
+MLK_STATIC_TESTABLE void mlk_poly_mulcache_compute_c(mlk_poly_mulcache *x,
+                                                     const mlk_poly *a)
+__contract__(
+  requires(memory_no_alias(x, sizeof(mlk_poly_mulcache)))
+  requires(memory_no_alias(a, sizeof(mlk_poly)))
+  assigns(memory_slice(x, sizeof(mlk_poly_mulcache)))
+)
 {
   unsigned i;
-#if defined(MLK_USE_NATIVE_POLY_MULCACHE_COMPUTE)
-  int ret;
-  ret = mlk_poly_mulcache_compute_native(x->coeffs, a->coeffs);
-  if (ret == MLK_NATIVE_FUNC_SUCCESS)
-  {
-    return;
-  }
-#endif /* MLK_USE_NATIVE_POLY_MULCACHE_COMPUTE */
   for (i = 0; i < MLKEM_N / 4; i++)
   __loop__(
     invariant(i <= MLKEM_N / 4)
-    invariant(array_abs_bound(x->coeffs, 0, 2 * i, MLKEM_Q)))
+    invariant(array_abs_bound(x->coeffs, 0, 2 * i, MLKEM_Q))
+    decreases(MLKEM_N / 4 - i))
   {
     x->coeffs[2 * i + 0] = mlk_fqmul(a->coeffs[4 * i + 1], mlk_zetas[64 + i]);
-    x->coeffs[2 * i + 1] = mlk_fqmul(a->coeffs[4 * i + 3], -mlk_zetas[64 + i]);
+    /* The values in zeta table are <= MLKEM_Q in absolute value,
+     * so the negation in int16_t is safe. */
+    x->coeffs[2 * i + 1] =
+        mlk_fqmul(a->coeffs[4 * i + 3], (int16_t)(-mlk_zetas[64 + i]));
   }
 
   /*
@@ -273,6 +299,21 @@ void mlk_poly_mulcache_compute(mlk_poly_mulcache *x, const mlk_poly *a)
    * implementations, but checked here nonetheless.
    */
   mlk_assert_abs_bound(x, MLKEM_N / 2, MLKEM_Q);
+}
+
+MLK_INTERNAL_API
+void mlk_poly_mulcache_compute(mlk_poly_mulcache *x, const mlk_poly *a)
+{
+#if defined(MLK_USE_NATIVE_POLY_MULCACHE_COMPUTE)
+  int ret;
+  ret = mlk_poly_mulcache_compute_native(x->coeffs, a->coeffs);
+  if (ret == MLK_NATIVE_FUNC_SUCCESS)
+  {
+    return;
+  }
+#endif /* MLK_USE_NATIVE_POLY_MULCACHE_COMPUTE */
+
+  mlk_poly_mulcache_compute_c(x, a);
 }
 
 /*
@@ -304,7 +345,8 @@ void mlk_poly_mulcache_compute(mlk_poly_mulcache *x, const mlk_poly *a)
 
 /* Reference: Embedded in `ntt()` in the reference implementation @[REF]. */
 static void mlk_ntt_butterfly_block(int16_t r[MLKEM_N], int16_t zeta,
-                                    unsigned start, unsigned len, int bound)
+                                    unsigned start, unsigned len,
+                                    unsigned bound)
 __contract__(
   requires(start < MLKEM_N)
   requires(1 <= len && len <= MLKEM_N / 2 && start + 2 * len <= MLKEM_N)
@@ -330,12 +372,14 @@ __contract__(
     invariant(array_abs_bound(r, 0,           j,           bound + MLKEM_Q))
     invariant(array_abs_bound(r, j,           start + len, bound))
     invariant(array_abs_bound(r, start + len, j + len,     bound + MLKEM_Q))
-    invariant(array_abs_bound(r, j + len,     MLKEM_N,     bound)))
+    invariant(array_abs_bound(r, j + len,     MLKEM_N,     bound))
+    decreases(start + len - j))
   {
     int16_t t;
     t = mlk_fqmul(r[j + len], zeta);
-    r[j + len] = r[j] - t;
-    r[j] = r[j] + t;
+    /* The precondition implies that the arithmetic does not overflow. */
+    r[j + len] = (int16_t)(r[j] - t);
+    r[j] = (int16_t)(r[j] + t);
   }
 }
 
@@ -358,13 +402,14 @@ __contract__(
   unsigned start, k, len;
   /* Twiddle factors for layer n are at indices 2^(n-1)..2^n-1. */
   k = 1u << (layer - 1);
-  len = MLKEM_N >> layer;
+  len = (unsigned)MLKEM_N >> layer;
   for (start = 0; start < MLKEM_N; start += 2 * len)
   __loop__(
     invariant(start < MLKEM_N + 2 * len)
     invariant(k <= MLKEM_N / 2 && 2 * len * k == start + MLKEM_N)
     invariant(array_abs_bound(r, 0, start, layer * MLKEM_Q + MLKEM_Q))
-    invariant(array_abs_bound(r, start, MLKEM_N, layer * MLKEM_Q)))
+    invariant(array_abs_bound(r, start, MLKEM_N, layer * MLKEM_Q))
+    decreases(MLKEM_N - start))
   {
     int16_t zeta = mlk_zetas[k++];
     mlk_ntt_butterfly_block(r, zeta, start, len, layer * MLKEM_Q);
@@ -383,32 +428,26 @@ __contract__(
 /* Reference: `ntt()` in the reference implementation @[REF].
  * - Iterate over `layer` instead of `len` in the outer loop
  *   to simplify computation of zeta index. */
-MLK_INTERNAL_API
-void mlk_poly_ntt(mlk_poly *p)
+MLK_STATIC_TESTABLE void mlk_poly_ntt_c(mlk_poly *p)
+__contract__(
+  requires(memory_no_alias(p, sizeof(mlk_poly)))
+  requires(array_abs_bound(p->coeffs, 0, MLKEM_N, MLKEM_Q))
+  assigns(memory_slice(p, sizeof(mlk_poly)))
+  ensures(array_abs_bound(p->coeffs, 0, MLKEM_N, MLK_NTT_BOUND))
+)
 {
   unsigned layer;
   int16_t *r;
 
   mlk_assert_abs_bound(p, MLKEM_N, MLKEM_Q);
 
-#if defined(MLK_USE_NATIVE_NTT)
-  {
-    int ret;
-    ret = mlk_ntt_native(p->coeffs);
-    if (ret == MLK_NATIVE_FUNC_SUCCESS)
-    {
-      mlk_assert_abs_bound(p, MLKEM_N, MLK_NTT_BOUND);
-      return;
-    }
-  }
-#endif /* MLK_USE_NATIVE_NTT */
-
   r = p->coeffs;
 
   for (layer = 1; layer <= 7; layer++)
   __loop__(
     invariant(1 <= layer && layer <= 8)
-    invariant(array_abs_bound(r, 0, MLKEM_N, layer * MLKEM_Q)))
+    invariant(array_abs_bound(r, 0, MLKEM_N, layer * MLKEM_Q))
+    decreases(8 - layer))
   {
     mlk_ntt_layer(r, layer);
   }
@@ -417,7 +456,25 @@ void mlk_poly_ntt(mlk_poly *p)
   mlk_assert_abs_bound(p, MLKEM_N, MLK_NTT_BOUND);
 }
 
+MLK_INTERNAL_API
+void mlk_poly_ntt(mlk_poly *r)
+{
+#if defined(MLK_USE_NATIVE_NTT)
+  int ret;
+  mlk_assert_abs_bound(r, MLKEM_N, MLKEM_Q);
+  ret = mlk_ntt_native(r->coeffs);
+  if (ret == MLK_NATIVE_FUNC_SUCCESS)
+  {
+    mlk_assert_abs_bound(r, MLKEM_N, MLK_NTT_BOUND);
+    return;
+  }
+#endif /* MLK_USE_NATIVE_NTT */
 
+  mlk_poly_ntt_c(r);
+}
+
+
+#if !defined(MLK_CONFIG_NO_ENCAPS_API) || !defined(MLK_CONFIG_NO_DECAPS_API)
 /* Compute one layer of inverse NTT */
 
 /* Reference: Embedded into `invntt()` in the reference implementation @[REF] */
@@ -430,14 +487,15 @@ __contract__(
   ensures(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q)))
 {
   unsigned start, k, len;
-  len = (MLKEM_N >> layer);
+  len = (unsigned)MLKEM_N >> layer;
   k = (1u << layer) - 1;
   for (start = 0; start < MLKEM_N; start += 2 * len)
   __loop__(
     invariant(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q))
     invariant(start <= MLKEM_N && k <= 127)
     /* Normalised form of k == MLKEM_N / len - 1 - start / (2 * len) */
-    invariant(2 * len * k + start == 2 * MLKEM_N - 2 * len))
+    invariant(2 * len * k + start == 2 * MLKEM_N - 2 * len)
+    decreases(MLKEM_N - start))
   {
     unsigned j;
     int16_t zeta = mlk_zetas[k--];
@@ -445,11 +503,13 @@ __contract__(
     __loop__(
       invariant(start <= j && j <= start + len)
       invariant(start <= MLKEM_N && k <= 127)
-      invariant(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q)))
+      invariant(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q))
+      decreases(start + len - j))
     {
       int16_t t = r[j];
-      r[j] = mlk_barrett_reduce(t + r[j + len]);
-      r[j + len] = r[j + len] - t;
+      /* The preconditions imply that the arithmetic does not overflow. */
+      r[j] = mlk_barrett_reduce((int16_t)(t + r[j + len]));
+      r[j + len] = (int16_t)(r[j + len] - t);
       r[j + len] = mlk_fqmul(r[j + len], zeta);
     }
   }
@@ -460,21 +520,16 @@ __contract__(
  *              while the reference implementation normalizes at
  *              the end. This allows us to drop a call to `poly_reduce()`
  *              from the base multiplication. */
-MLK_INTERNAL_API
-void mlk_poly_invntt_tomont(mlk_poly *p)
+MLK_STATIC_TESTABLE void mlk_poly_invntt_tomont_c(mlk_poly *p)
+__contract__(
+  requires(memory_no_alias(p, sizeof(mlk_poly)))
+  assigns(memory_slice(p, sizeof(mlk_poly)))
+  ensures(array_abs_bound(p->coeffs, 0, MLKEM_N, MLK_INVNTT_BOUND))
+)
 {
   unsigned j, layer;
   const int16_t f = 1441; /* check-magic: 1441 == pow(2,32 - 7,MLKEM_Q) */
   int16_t *r = p->coeffs;
-#if defined(MLK_USE_NATIVE_INTT)
-  int ret;
-  ret = mlk_intt_native(p->coeffs);
-  if (ret == MLK_NATIVE_FUNC_SUCCESS)
-  {
-    mlk_assert_abs_bound(p, MLKEM_N, MLK_INVNTT_BOUND);
-    return;
-  }
-#endif /* MLK_USE_NATIVE_INTT */
 
   /*
    * Scale input polynomial to account for Montgomery factor
@@ -484,7 +539,8 @@ void mlk_poly_invntt_tomont(mlk_poly *p)
   for (j = 0; j < MLKEM_N; j++)
   __loop__(
     invariant(j <= MLKEM_N)
-    invariant(array_abs_bound(r, 0, j, MLKEM_Q)))
+    invariant(array_abs_bound(r, 0, j, MLKEM_Q))
+    decreases(MLKEM_N - j))
   {
     r[j] = mlk_fqmul(r[j], f);
   }
@@ -493,7 +549,8 @@ void mlk_poly_invntt_tomont(mlk_poly *p)
   for (layer = 7; layer > 0; layer--)
   __loop__(
     invariant(0 <= layer && layer < 8)
-    invariant(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q)))
+    invariant(array_abs_bound(r, 0, MLKEM_N, MLKEM_Q))
+    decreases(layer))
   {
     mlk_invntt_layer(r, layer);
   }
@@ -501,7 +558,23 @@ void mlk_poly_invntt_tomont(mlk_poly *p)
   mlk_assert_abs_bound(p, MLKEM_N, MLK_INVNTT_BOUND);
 }
 
-#else /* !MLK_CONFIG_MULTILEVEL_NO_SHARED */
+MLK_INTERNAL_API
+void mlk_poly_invntt_tomont(mlk_poly *r)
+{
+#if defined(MLK_USE_NATIVE_INTT)
+  int ret;
+  ret = mlk_intt_native(r->coeffs);
+  if (ret == MLK_NATIVE_FUNC_SUCCESS)
+  {
+    mlk_assert_abs_bound(r, MLKEM_N, MLK_INVNTT_BOUND);
+    return;
+  }
+#endif /* MLK_USE_NATIVE_INTT */
+
+  mlk_poly_invntt_tomont_c(r);
+}
+#endif /* !MLK_CONFIG_NO_ENCAPS_API || !MLK_CONFIG_NO_DECAPS_API */
+#else  /* !MLK_CONFIG_MULTILEVEL_NO_SHARED */
 
 MLK_EMPTY_CU(mlk_poly)
 
