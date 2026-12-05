@@ -54,8 +54,8 @@ jobs:
 
       - name: Install cargo-audit and cargo-deny
         run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-deny --version 0.20.2 --locked
 
       - name: Frontend quality gate
         working-directory: frontend
